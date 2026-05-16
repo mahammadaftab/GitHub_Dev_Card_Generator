@@ -269,7 +269,7 @@
 
                 if (response.ok && !data.error) {
                     document.getElementById('card-render').innerHTML = data.html;
-                    currentCardUrl = `http://localhost:8080${data.card_url}`;
+                    currentCardUrl = `${BACKEND_URL}${data.card_url}`;
                     resultContainer.style.display = 'block';
                 } else {
                     throw new Error(data.error || data.detail || 'Failed to generate card');

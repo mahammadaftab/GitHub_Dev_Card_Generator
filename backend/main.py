@@ -1,15 +1,15 @@
 import os
+import json
+import traceback
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, FileResponse
+from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 from pathlib import Path
 from dotenv import load_dotenv
 
-from google.adk import Runner
-from google.adk.sessions import InMemorySessionService
-from google.adk.memory import InMemoryMemoryService
-from agent import github_card_agent
+# Import our MCP tools directly for the simplified agent logic
+from mcp_server import scrape_github, analyze_profile, generate_card_html, save_card
 
 load_dotenv()
 
@@ -23,18 +23,6 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Initialize Services
-session_service = InMemorySessionService()
-memory_service = InMemoryMemoryService()
-
-# Create Runner
-runner = Runner(
-    app_name="github_card_app",
-    agent=github_card_agent,
-    session_service=session_service,
-    memory_service=memory_service
-)
-
 class GenerateRequest(BaseModel):
     username: str
 
@@ -44,49 +32,61 @@ async def health():
 
 @app.post("/generate")
 async def generate_card(request: GenerateRequest):
-    """Triggers the agent to generate a dev card for the given username."""
+    """Orchestrates the card generation sequence: scrape -> analyze -> generate -> save."""
     username = request.username
     if not username:
         raise HTTPException(status_code=400, detail="Username is required")
 
     try:
-        # Define a session ID based on username
-        session_id = f"session_{username}"
+        print(f"Starting generation for: {username}")
         
-        # Run the agent
-        # The agent is instructed to follow the sequence: scrape -> analyze -> generate -> save
-        response = await runner.run(
-            input=f"Generate a dev card for {username}",
-            session_id=session_id
-        )
+        # 1. Scrape GitHub
+        try:
+            github_data = await scrape_github(username)
+        except Exception as e:
+            return {"username": username, "error": f"Failed to scrape GitHub: {str(e)}"}
 
-        # The agent's final response should contain the results or confirmation
-        # Since the agent saves the card, we can look for it in the static directory
-        card_path = Path(__file__).parent / "static" / "cards" / f"{username}.html"
-        
-        if card_path.exists():
-            with open(card_path, "r", encoding="utf-8") as f:
-                html_content = f.read()
-            return {
-                "username": username,
-                "card_url": f"/card/{username}",
-                "html": html_content,
-                "agent_response": response.text
-            }
-        else:
-            return {
-                "username": username,
-                "error": "Card generation failed or was incomplete.",
-                "agent_response": response.text
-            }
+        # 2. Analyze Profile with Gemini
+        try:
+            analysis = await analyze_profile(github_data)
+        except Exception as e:
+            return {"username": username, "error": f"Failed to analyze profile: {str(e)}"}
+
+        # 3. Generate HTML
+        try:
+            html_content = await generate_card_html(username, github_data, analysis)
+        except Exception as e:
+            return {"username": username, "error": f"Failed to generate card HTML: {str(e)}"}
+
+        # 4. Save Card
+        try:
+            card_url = await save_card(username, html_content)
+        except Exception as e:
+            return {"username": username, "error": f"Failed to save card: {str(e)}"}
+
+        return {
+            "username": username,
+            "card_url": card_url,
+            "html": html_content,
+            "status": "success"
+        }
 
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        print(f"General Error: {e}")
+        return {
+            "username": username,
+            "error": f"Internal Server Error: {str(e)}",
+            "traceback": traceback.format_exc()
+        }
 
 @app.get("/card/{username}", response_class=HTMLResponse)
 async def serve_card(username: str):
     """Serves the saved HTML card."""
-    card_path = Path(__file__).parent / "static" / "cards" / f"{username}.html"
+    if os.name == 'posix':
+        card_path = Path("/tmp/cards") / f"{username}.html"
+    else:
+        card_path = Path(__file__).parent / "static" / "cards" / f"{username}.html"
+
     if not card_path.exists():
         raise HTTPException(status_code=404, detail="Card not found")
     
